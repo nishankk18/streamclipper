@@ -32,13 +32,14 @@ def _setting(name: str) -> str:
     # snapshot from its last start, while .env is edited live (bind-mounted).
     try:
         from dotenv import dotenv_values
+    except ImportError:  # python-dotenv missing: only the process environment is used
+        dotenv_values = None
+    if dotenv_values is not None:
         for path in _ENV_FILES:
             if os.path.isfile(path):
                 value = dotenv_values(path).get(name)
                 if value is not None:
                     return str(value).strip()
-    except ImportError:
-        pass
     return os.environ.get(name, "").strip()
 
 
