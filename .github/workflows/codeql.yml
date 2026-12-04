@@ -44,6 +44,5 @@ jobs:
                   for r in run.get("results", []):
                       loc = r["locations"][0]["physicalLocation"]
                       found.append(f'{r["ruleId"]}: {loc["artifactLocation"]["uri"]}:{loc.get("region", {}).get("startLine")} {r["message"]["text"]}')
-          print("
-".join(found) or "No CodeQL findings.")
+          print("\n".join(found) or "No CodeQL findings.")
           sys.exit(1 if found else 0)
