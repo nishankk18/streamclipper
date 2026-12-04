@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "streamclipper"
+dynamic = ["version"]
+description = "Turn live Twitch/Kick/YouTube streams into ready-to-post vertical Shorts while the stream is still running."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["twitch", "kick", "youtube", "shorts", "tiktok", "reels", "clipping", "streamlink", "ffmpeg", "gemini"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Operating System :: OS Independent",
+  "Topic :: Multimedia :: Video :: Conversion",
+  "Environment :: Console",
+]
+dependencies = [
+  "streamlink>=7.0",
+  "pillow>=10.3",
+]
+
+[project.optional-dependencies]
+captions = [
+  "faster-whisper>=1.1",
+  "kokoro>=0.9",
+  "soundfile>=0.12",
+  "numpy>=1.26",
+]
+dev = ["pytest>=8", "ruff>=0.8", "build>=1.2", "pip-audit>=2.7"]
+
+[project.scripts]
+streamclipper = "streamclipper.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/nishankk18/streamclipper"
+Issues = "https://github.com/nishankk18/streamclipper/issues"
+
+[tool.setuptools]
+packages = ["streamclipper"]
+
+[tool.setuptools.dynamic]
+version = { attr = "streamclipper.__version__" }
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["openshorts-patch", "docs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501", "B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

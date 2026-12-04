@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="streamclipper logo">
+  <rect width="512" height="512" rx="112" fill="#0A0A0A"/>
+  <path d="M300 72 L150 290 H245 L210 440 L370 205 H272 Z" fill="#C6FF00"/>
+  <circle cx="400" cy="112" r="30" fill="#FF3B30"/>
+</svg>

@@ -1,0 +1,5 @@
+{
+  "_comment": "Copy to streamers.json. Live channel folder name (output/live/<channel>/...) -> how the streamer is named in titles. Gemini is told this name, and other listed names are replaced with it.",
+  "examplestreamer": "ExampleStreamer",
+  "otherstreamer": "Other Streamer"
+}

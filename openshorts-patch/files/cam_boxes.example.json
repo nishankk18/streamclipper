@@ -1,0 +1,4 @@
+{
+  "_comment": "Copy to cam_boxes.json. Fixed webcam box per streamer channel (folder name under output/live/), as [x, y, w, h] in pixels of a 1920x1080 frame (scaled to the real frame size). When set, the gameplay layout uses it instead of asking Gemini. Keep the box at the cam band's aspect (about 1.76:1 with GAMEPLAY_CAM_RATIO=0.32) so it is used as-is.",
+  "examplestreamer": [180, 792, 434, 246]
+}

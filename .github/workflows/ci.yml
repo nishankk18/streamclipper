@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENSHORTS_COMMIT: 8af4a48a2bdda96c9a02bb8df3f09d4e7ec99e0f
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check .
+
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13"]
+        include:
+          - os: windows-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build
+      - run: python -m build
+      - name: Install the wheel and run the CLI
+        run: |
+          python -m venv /tmp/wheel
+          /tmp/wheel/bin/pip install dist/*.whl
+          /tmp/wheel/bin/streamclipper --version
+          /tmp/wheel/bin/streamclipper --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  openshorts-patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch OpenShorts at the pinned commit
+        run: |
+          git init openshorts
+          git -C openshorts remote add origin https://github.com/mutonby/openshorts
+          git -C openshorts fetch --depth 1 origin "$OPENSHORTS_COMMIT"
+          git -C openshorts checkout FETCH_HEAD
+      - name: Apply the patch
+        run: |
+          git -C openshorts apply --check ../openshorts-patch/openshorts.diff
+          git -C openshorts apply ../openshorts-patch/openshorts.diff
+          cp -r openshorts-patch/files/. openshorts/
+      - name: Run the patch tests
+        working-directory: openshorts
+        run: |
+          pip install pytest python-dotenv numpy
+          pytest -q -p no:cacheprovider tests/test_gameplay_layout.py tests/test_content_context.py
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve the shipped (runtime) dependencies
+        run: |
+          python -m venv /tmp/runtime
+          /tmp/runtime/bin/pip install .
+          /tmp/runtime/bin/pip freeze --exclude streamclipper > runtime-requirements.txt
+          cat runtime-requirements.txt
+      - run: pip install pip-audit
+      - run: pip-audit --strict -r runtime-requirements.txt

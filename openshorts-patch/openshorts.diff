@@ -1,0 +1,715 @@
+diff --git a/app.py b/app.py
+index 2095e61..de8cc38 100644
+--- a/app.py
++++ b/app.py
+@@ -2783,8 +2783,18 @@ def _upload_job_id(filename: str) -> str:
+ def _not_a_job_dir(name) -> bool:
+     """Dot entries of OUTPUT_DIR are the instances' shared state, never a job:
+     the country database (``.geoip/``), the queue watch and mode files, the
+-    priority stamp, lock files. No sweep, size cap or purge touches them."""
+-    return str(name).startswith(".")
++    priority stamp, lock files. No sweep, size cap or purge touches them.
++
++    Local change: folders named in KEEP_OUTPUT_DIRS (default "live,variation")
++    hold CLI / live-clipper work that spans many runs (one top-level folder per
++    channel tree), so the 24 h sweep and the size cap must not delete them
++    wholesale mid-job. live_clipper and post_queue manage their contents."""
++    return str(name).startswith(".") or str(name) in _KEEP_OUTPUT_DIRS
++
++
++_KEEP_OUTPUT_DIRS = {
++    d.strip() for d in os.environ.get("KEEP_OUTPUT_DIRS", "live,variation").split(",") if d.strip()
++}
+ 
+ 
+ def _sweep_expired_job_dirs(now):
+@@ -5214,6 +5224,7 @@ LAYOUT_ENV = {
+     "screencast": "SCREENCAST_LAYOUT",  # slides/screen share over the speaker
+     "speaker_cut": "SPEAKER_CUT",     # hard cuts to whoever is talking
+     "punch_in": "PUNCH_IN",           # small push on the clip's beats
++    "gameplay": "GAMEPLAY_LAYOUT",    # local addition: webcam band over gameplay
+ }
+ 
+ # Stacking and cutting both need to know who is speaking.
+diff --git a/clip_selection.py b/clip_selection.py
+index 6b548a9..0d8403a 100644
+--- a/clip_selection.py
++++ b/clip_selection.py
+@@ -388,3 +388,67 @@ def snap_clip_to_words(start, end, words, video_duration,
+     if new_end <= new_start or new_end - new_start < min_duration:
+         return original
+     return (round(new_start, 3), round(new_end, 3))
++
++
++_SENTENCE_END = (".", "!", "?", "…", "。", "！", "？")
++
++
++def snap_clip_to_sentences(start, end, words, min_duration=15.0, max_duration=60.0,
++                           back_window=15.0, fwd_window=8.0, pause=0.7):
++    """
++    Local change: widen a proposed clip to whole sentences.
++
++    The model's proposals often land mid-sentence ("...to the two characters"),
++    and the word snap above only moves a cut to the nearest word gap, which is
++    still mid-sentence. This moves the start back to where its sentence begins
++    and the end forward to where its sentence finishes, within the windows and
++    the duration bounds. A sentence boundary is a word ending in . ! ? or a
++    pause of at least `pause` seconds. Returns (start, end); unchanged where no
++    boundary is close enough (e.g. gameplay with little speech).
++    Run before snap_clip_to_words, which then adds the lead/tail silence.
++    """
++    start, end = float(start), float(end)
++    if not words or end <= start:
++        return start, end
++    n = len(words)
++    ws = [float(w.get("s", 0)) for w in words]
++    we = [float(w.get("e", 0)) for w in words]
++    txt = [str(w.get("w", "")).strip() for w in words]
++
++    def ends_sentence(i):
++        return (i == n - 1 or txt[i].endswith(_SENTENCE_END)
++                or ws[i + 1] - we[i] >= pause)
++
++    starts = [ws[i] for i in range(n) if i == 0 or ends_sentence(i - 1)]
++    ends = [we[i] for i in range(n) if ends_sentence(i)]
++
++    # Start: latest sentence start at or before the proposal, else the first one after it
++    # that still leaves room for a minimum-length clip.
++    before = [s for s in starts if start - back_window <= s <= start + 0.05]
++    after = [s for s in starts if start < s <= end - min_duration]
++    new_start = max(before) if before else (min(after) if after else start)
++
++    # End: earliest sentence end at or after the proposal, else the last one before it
++    # that still leaves a minimum-length clip.
++    later = [e for e in ends if end - 0.05 <= e <= end + fwd_window]
++    if not later:  # a long run-on: keep going forward while the clip still fits
++        later = [e for e in ends if end < e <= new_start + max_duration]
++    earlier = [e for e in ends if new_start + min_duration <= e < end]
++    if later and earlier and min(later) - end > end - max(earlier) + fwd_window:
++        later = []  # the next full stop is far away; ending a bit early is better
++    new_end = min(later) if later else (max(earlier) if earlier else end)
++
++    if new_end - new_start > max_duration:
++        # Too long: pull the end back to the last sentence end that fits.
++        fit = [e for e in ends if new_start + min_duration <= e <= new_start + max_duration]
++        if fit:
++            new_end = max(fit)
++        else:
++            # Pull the start forward to the first sentence start that fits.
++            fit = [s for s in starts if new_end - max_duration <= s <= new_end - min_duration]
++            if not fit:
++                return start, end
++            new_start = min(fit)
++    if new_end - new_start < min_duration or new_end <= new_start:
++        return start, end
++    return round(new_start, 3), round(new_end, 3)
+diff --git a/dashboard/src/App.jsx b/dashboard/src/App.jsx
+index 4ebcfd8..ed080cf 100644
+--- a/dashboard/src/App.jsx
++++ b/dashboard/src/App.jsx
+@@ -924,7 +924,8 @@ function App() {
+   // A self-hosted server running the moment picker on a local LLM
+   // (LLM_BASE_URL) does not need a Gemini key for the core pipeline.
+   const geminiOk = !!apiKey || !!localLlm;
+-  const keysMissing = !billingEnabled && (!geminiOk || !uploadPostKey);
++  // Local change: Upload-Post is only for posting (we use Postiz), so it does not gate clipping.
++  const keysMissing = !billingEnabled && !geminiOk;
+   const needsPlan = billingEnabled && !isManaged;   // hosted, signed-out or no active plan/trial
+ 
+   // Fresh sign-up: Clip Generator tutorial (AuthContext set os_show_clip_tutorial
+@@ -1646,11 +1647,7 @@ function App() {
+               >
+                 <AlertTriangle size={12} />
+                 <span className="hidden md:inline">
+-                  {!geminiOk && !uploadPostKey
+-                    ? 'Gemini & Upload-Post keys missing'
+-                    : !geminiOk
+-                      ? 'Gemini API Key Missing'
+-                      : 'Upload-Post API Key Missing'}
++                  Gemini API Key Missing
+                 </span>
+                 <span className="md:hidden">keys missing</span>
+               </button>
+@@ -1666,11 +1663,7 @@ function App() {
+               <div className="min-w-0">
+                 <span className="font-medium text-ink">Required API keys missing.</span>{' '}
+                 <span className="text-muted">
+-                  {!geminiOk && !uploadPostKey
+-                    ? 'Set your Gemini and Upload-Post API keys to use OpenShorts.'
+-                    : !geminiOk
+-                      ? 'Set your Gemini API key to use OpenShorts.'
+-                      : 'Set your Upload-Post API key to use OpenShorts.'}
++                  Set your Gemini API key to make clips. Upload-Post is optional (only for posting).
+                 </span>
+               </div>
+             </div>
+@@ -2578,11 +2571,7 @@ function App() {
+         isOpen={showKeyModal}
+         onClose={() => setShowKeyModal(false)}
+         eyebrow="SETUP"
+-        title={!geminiOk && !uploadPostKey
+-          ? 'Required API Keys Missing'
+-          : !geminiOk
+-            ? 'Gemini API Key Required'
+-            : 'Upload-Post API Key Required'}
++        title="Gemini API Key Required"
+         footer={
+           <div className="flex gap-3">
+             <button
+diff --git a/dashboard/src/components/MediaInput.jsx b/dashboard/src/components/MediaInput.jsx
+index 1a76f5b..58b6a85 100644
+--- a/dashboard/src/components/MediaInput.jsx
++++ b/dashboard/src/components/MediaInput.jsx
+@@ -365,6 +365,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
+                                     <option value="auto">Auto (AI picks per video)</option>
+                                     <option value="split">Two speakers stacked</option>
+                                     <option value="screencast">Screen over presenter</option>
++                                    <option value="gameplay">Gameplay + facecam (streams)</option>
+                                     <option value="none">Single crop only</option>
+                                 </select>
+                             </div>
+diff --git a/gemini_worker.py b/gemini_worker.py
+index e8bcc78..65e743a 100644
+--- a/gemini_worker.py
++++ b/gemini_worker.py
+@@ -613,7 +613,8 @@ def main() -> int:
+         # placeholder for one: it ranks whatever it is given.
+         fmt["min_clips"], fmt["max_clips"] = clip_count_targets(len(payload.get("windows") or []))
+         fmt["min_secs"], fmt["max_secs"] = clip_duration_bounds()
+-    prompt = template.format(**fmt)
++    import content_context
++    prompt = template.format(**fmt) + content_context.instruction()
+ 
+     _log(f"🤖 Gemini worker request: mode={args.mode} strategy={args.strategy} model={model_name} items={len(payload.get('windows', []))}")
+     response = client.models.generate_content(
+diff --git a/hook_grounding.py b/hook_grounding.py
+index cb70785..a4df85a 100644
+--- a/hook_grounding.py
++++ b/hook_grounding.py
+@@ -24,7 +24,9 @@ import json
+ import os
+ from typing import Optional
+ 
+-SCREEN_LAYOUTS = {"screencast", "wide", "inset"}
++import content_context
++
++SCREEN_LAYOUTS = {"screencast", "wide", "inset", "gameplay"}
+ FRAMES = int(os.environ.get("HOOK_GROUNDING_FRAMES", "3"))
+ WIDTH = int(os.environ.get("HOOK_GROUNDING_WIDTH", "1024"))
+ # Ignore a blip: the screen stretches must cover this share of the clip.
+@@ -162,7 +164,8 @@ def reground(clip_path, clip, transcript, start, end) -> Optional[dict]:
+             language=language,
+             current_hook=clip.get("viral_hook_text") or "",
+             current_title=clip.get("video_title_for_youtube_short") or "",
+-            transcript=clip_words(transcript, start, end)[:4000] or "(no speech)")
++            transcript=clip_words(transcript, start, end)[:4000] or "(no speech)"
++        ) + content_context.instruction()
+         answer = _ask_gemini(frames, prompt, api_key)
+         hook = str(answer.get("viral_hook_text") or "").strip()
+         title = str(answer.get("video_title_for_youtube_short") or "").strip()
+@@ -173,6 +176,8 @@ def reground(clip_path, clip, transcript, start, end) -> Optional[dict]:
+         clip["viral_hook_text"] = hook
+         if title:
+             clip["video_title_for_youtube_short"] = title[:100]
++        content_context.fix_clip(clip)
++        hook = clip["viral_hook_text"]
+         clip["hook_grounding"] = {
+             "on_screen": str(answer.get("on_screen") or "")[:200],
+             "before": before,
+diff --git a/hooks.py b/hooks.py
+index aadbe03..d60cb8d 100644
+--- a/hooks.py
++++ b/hooks.py
+@@ -442,6 +442,19 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
+     if ranges is None:
+         ranges = _layouts.read(video_path)
+     ranges = _layouts.normalise(ranges)
++    # Local addition: on the GAMEPLAY layout (webcam at the bottom) the title
++    # has a fixed spot: centred at the top of the gameplay, where it covers
++    # neither the streamer nor the captions on the seam.
++    if any(r["layout"] == "gameplay" and r.get("seam") and r["start"] < window_end
++           for r in ranges):
++        try:
++            y = float(os.environ.get("GAMEPLAY_HOOK_Y", str(hook_placement.TOP_MARGIN + 0.02)))
++        except ValueError:
++            y = hook_placement.TOP_MARGIN + 0.02
++        w, h = first_dims
++        print(f"   🎯 Hook placement: gameplay layout, top of the game at y={y:.2f}")
++        return {"image": (hook_filename, w, h), "y_px": int(round(y * video_height)),
++                "y": round(y, 3), "scale": 1.0}
+     bands = hook_placement.caption_bands(ranges, 0.0, window_end, has_captions)
+     # A WIDE picture floats in blur: keep the hook in the blur when it fits,
+     # and only fall back to the caption-only rule when it does not.
+@@ -582,7 +595,7 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
+             ffmpeg_cmd = [
+                 'ffmpeg', '-y',
+                 '-i', video_path,
+-                '-i', img_path,
++                *_image_input(img_path, duration),
+                 '-i', logo_path,
+                 '-filter_complex', graph,
+                 *hooked_out,
+@@ -596,13 +609,13 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
+             ffmpeg_cmd = [
+                 'ffmpeg', '-y',
+                 '-i', video_path,
+-                '-i', img_path,
++                *_image_input(img_path, duration),
+                 '-filter_complex', graph,
+                 *hooked_out,
+                 '-map', '[s]', '-map', '0:a?', *tail, extra_path,
+             ]
+         else:
+-            ffmpeg_cmd = _overlay_cmd(video_path, img_path, overlay, output_path)
++            ffmpeg_cmd = _overlay_cmd(video_path, img_path, overlay, output_path, duration)
+ 
+         outputs = [] if lazy else [output_path]
+         if also:
+@@ -620,7 +633,7 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
+             except Exception as e:
+                 # No recipe, no on-demand file: encode the hooked picture now.
+                 print(f"⚠️ Hook recipe not kept ({e}); encoding {output_path} now")
+-                cmd = _overlay_cmd(video_path, img_path, overlay, output_path)
++                cmd = _overlay_cmd(video_path, img_path, overlay, output_path, duration)
+                 done = _run_encode(cmd, video_path, [output_path])
+                 if done.returncode != 0 and not finished_before_crash(done, [output_path]):
+                     raise subprocess.CalledProcessError(done.returncode, cmd,
+@@ -653,9 +666,34 @@ LAZY = os.environ.get("HOOK_LAZY", "1").strip() != "0"
+ RECIPE_PREFIX = ".hookrecipe_"
+ 
+ 
++# Local addition: the title fades out over its last HOOK_FADE_SECONDS instead
++# of vanishing in one frame. 0 = the old hard cut.
++try:
++    FADE_SECONDS = max(0.0, float(os.environ.get("HOOK_FADE_SECONDS", "0.6")))
++except ValueError:
++    FADE_SECONDS = 0.6
++
++
++def _fades(duration):
++    return bool(duration) and FADE_SECONDS > 0 and float(duration) > FADE_SECONDS
++
++
++def _image_input(img_path, duration):
++    """The overlay image as an ffmpeg input. A fading title needs it as a short
++    stream of frames (a single still frame cannot change its alpha over time)."""
++    if _fades(duration):
++        return ['-loop', '1', '-framerate', '30', '-t', f"{float(duration):.3f}",
++                '-i', img_path]
++    return ['-i', img_path]
++
++
+ def _overlay_graph(x, y, duration):
+-    return (f"[0:v][1:v]overlay={x}:{y}"
+-            + (f":enable='between(t,0,{float(duration)})'" if duration else ""))
++    enable = f":enable='between(t,0,{float(duration)})'" if duration else ""
++    if _fades(duration):
++        st = float(duration) - FADE_SECONDS
++        return (f"[1:v]format=rgba,fade=t=out:st={st:.3f}:d={FADE_SECONDS:.3f}:alpha=1[hookimg];"
++                f"[0:v][hookimg]overlay={x}:{y}:eof_action=pass{enable}")
++    return f"[0:v][1:v]overlay={x}:{y}{enable}"
+ 
+ 
+ def _encode_tail():
+@@ -663,8 +701,8 @@ def _encode_tail():
+             '-movflags', '+faststart']
+ 
+ 
+-def _overlay_cmd(video_path, img_path, overlay, output_path):
+-    return ['ffmpeg', '-y', '-i', video_path, '-i', img_path,
++def _overlay_cmd(video_path, img_path, overlay, output_path, duration=None):
++    return ['ffmpeg', '-y', '-i', video_path, *_image_input(img_path, duration),
+             '-filter_complex', overlay, *_encode_tail(), output_path]
+ 
+ 
+@@ -728,7 +766,7 @@ def materialize(output_dir, hooked_name):
+             duration is not None and not 0 < duration < 86400):
+         return False
+     tmp = os.path.join(output_dir, f".part_{uuid.uuid4().hex[:8]}_{hooked_name}")
+-    cmd = _overlay_cmd(source, png_path, _overlay_graph(x, y, duration), tmp)
++    cmd = _overlay_cmd(source, png_path, _overlay_graph(x, y, duration), tmp, duration)
+     try:
+         result = _run_encode(cmd, source, [tmp])
+         if result.returncode != 0 and not finished_before_crash(result, [tmp]):
+diff --git a/layout_ranges.py b/layout_ranges.py
+index 877cbf0..9e44d4c 100644
+--- a/layout_ranges.py
++++ b/layout_ranges.py
+@@ -42,6 +42,9 @@ def write(video_path, ranges):
+         band = _band(r[3] if len(r) > 3 else None)
+         if band:
+             entry["content"] = list(band)
++        seam = _seam(r[4] if len(r) > 4 else None)
++        if seam:
++            entry["seam"] = seam
+         payload.append(entry)
+     try:
+         with open(sidecar_path(video_path), "w") as f:
+@@ -75,6 +78,15 @@ def _band(value):
+     return None
+ 
+ 
++def _seam(value):
++    """Local addition: the GAMEPLAY caption line (frame fraction), or None."""
++    try:
++        v = float(value)
++    except (TypeError, ValueError):
++        return None
++    return round(v, 4) if 0.3 <= v <= 0.95 else None
++
++
+ def normalise(ranges):
+     """Accept the sidecar/metadata shape or bare tuples; drop anything odd
+     (an old metadata file, a hand-edited value) instead of raising. A
+@@ -85,9 +97,11 @@ def normalise(ranges):
+             if isinstance(r, dict):
+                 s, e, layout = r["start"], r["end"], r.get("layout", "")
+                 band = r.get("content")
++                seam = r.get("seam")
+             else:
+                 s, e, layout = r[:3]
+                 band = r[3] if len(r) > 3 else None
++                seam = r[4] if len(r) > 4 else None
+             s, e = float(s), float(e)
+         except (KeyError, TypeError, ValueError):
+             continue
+@@ -96,17 +110,29 @@ def normalise(ranges):
+             band = _band(band)
+             if band:
+                 entry["content"] = list(band)
++            seam = _seam(seam)
++            if seam:
++                entry["seam"] = seam
+             out.append(entry)
+     return out
+ 
+ 
+ def split_ranges(ranges):
+-    """(start, end) pairs of the stretches where captions belong on the seam."""
+-    return [(r["start"], r["end"]) for r in normalise(ranges) if r["layout"] == "split"]
++    """(start, end) pairs of the stretches where captions belong on the seam.
++
++    Local addition: a GAMEPLAY stretch with the webcam at the bottom comes back
++    as (start, end, seam), captions sitting just above that frame fraction."""
++    out = []
++    for r in normalise(ranges):
++        if r["layout"] == "split":
++            out.append((r["start"], r["end"]))
++        elif r["layout"] == "gameplay" and r.get("seam"):
++            out.append((r["start"], r["end"], r["seam"]))
++    return out
+ 
+ 
+ def in_split(t, splits):
+-    return any(s <= t < e for s, e in splits or [])
++    return any(r[0] <= t < r[1] for r in splits or [])
+ 
+ 
+ def remap(ranges, segments):
+@@ -133,6 +159,8 @@ def remap(ranges, segments):
+                          "layout": r["layout"]}
+                 if "content" in r:
+                     moved["content"] = r["content"]
++                if "seam" in r:
++                    moved["seam"] = r["seam"]
+                 out.append(moved)
+         offset += seg_e - seg_s
+     return out
+diff --git a/main.py b/main.py
+index c00149a..50db588 100644
+--- a/main.py
++++ b/main.py
+@@ -32,10 +32,11 @@ import layout_picker
+ import llm_backend
+ import yt_account
+ import twitch_signals
++import content_context
+ from clip_selection import (build_transcript_windows, clip_count_targets,
+                             clip_duration_bounds, dedupe_overlapping,
+                             score_batches, shortlist_target,
+-                            snap_clip_to_words, trim_to_best,
++                            snap_clip_to_words, snap_clip_to_sentences, trim_to_best,
+                             vision_segments)
+ from ffmpeg_utils import (video_encode_args, audio_encode_args, cut_clip, QUALITY,
+                           QUALITY_FAST, METADATA_SCRUB)
+@@ -967,6 +968,19 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
+             return ('bestvideo[vcodec^=avc1][height<=720][ext=mp4]+bestaudio[ext=m4a]/'
+                     'bestvideo[vcodec^=avc1][height<=720]+bestaudio/'
+                     'best[height<=720][ext=mp4]/best[height<=720]/best')
++        # Local change: the highest resolution YouTube has (1440p/4K come only
++        # as VP9 or AV1), not H.264 capped at 1080p. A webcam box in a stream
++        # VOD is ~370 px wide at 1080p and gets enlarged ~3x by the gameplay
++        # layout, so the source resolution is what decides its sharpness.
++        # AV1 is skipped: OpenCV in this image cannot decode it. DASH (https)
++        # before HLS: YouTube's HLS variants are 4-5x the size for the same
++        # resolution. Old behaviour: YT_MAX_QUALITY=0.
++        if os.environ.get("YT_MAX_QUALITY", "1") != "0":
++            return ('bestvideo[vcodec!^=av01][protocol^=http]+bestaudio[ext=m4a]/'
++                    'bestvideo[vcodec!^=av01]+bestaudio[ext=m4a]/'
++                    'bestvideo[vcodec!^=av01]+bestaudio/'
++                    'bestvideo[vcodec^=avc1][height<=1080]+bestaudio/'
++                    'best[ext=mp4]/best')
+         return ('bestvideo[vcodec^=avc1][height<=1080][ext=mp4]+bestaudio[ext=m4a]/'
+                 'bestvideo[vcodec^=avc1][height<=1080]+bestaudio/'
+                 'best[height<=1080][ext=mp4]/best[ext=mp4]/best')
+@@ -1426,7 +1440,7 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
+     ``mark`` (free plan, only with ``captions``): the same ffmpeg also writes
+     the served ``wm_`` copy of the captioned file, so mark_delivery finds it
+     made instead of decoding the captioned file again for its own pass."""
+-    text = (clip.get('viral_hook_text') or '').strip()
++    text = content_context.fix_game_name((clip.get('viral_hook_text') or '').strip())
+     if not text:
+         return None
+     style = os.environ.get("AUTO_HOOK_STYLE", "pill")
+@@ -2171,7 +2185,8 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
+         def _score_prompt(ws):
+             return gemini_worker.SCORE_PROMPT_TEMPLATE.format(
+                 video_duration=video_duration, language=language,
+-                windows_json=json.dumps(_payload(ws), ensure_ascii=False))
++                windows_json=json.dumps(_payload(ws), ensure_ascii=False)
++            ) + content_context.instruction()
+ 
+         for batch in score_batches(windows, SCORE_BATCH):
+             scored.extend(_run_stage_split(
+@@ -2205,7 +2220,8 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
+                     video_duration=video_duration, language=language,
+                     min_clips=lo, max_clips=hi,
+                     min_secs=min_secs, max_secs=max_secs,
+-                    windows_json=json.dumps(_payload(ws), ensure_ascii=False))
++                    windows_json=json.dumps(_payload(ws), ensure_ascii=False)
++                ) + content_context.instruction()
+             return build
+ 
+         shorts = _run_stage_split(client, model_name, shortlist,
+@@ -2248,7 +2264,10 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
+             # measured (distance to the nearest word before the snap; p90 was
+             # 0.4-0.5 s on 8 talks, 21-sep-2026, so the snap reaches it).
+             s["proposed"] = [s.get("start", 0), s.get("end", 0)]
+-            ns, ne = snap_clip_to_words(s.get("start", 0), s.get("end", 0), words, video_duration,
++            # Local change: widen to whole sentences first, then snap into the silence.
++            ss, se = snap_clip_to_sentences(s.get("start", 0), s.get("end", 0), words,
++                                            min_duration=min_secs, max_duration=max_secs)
++            ns, ne = snap_clip_to_words(ss, se, words, video_duration,
+                                         min_duration=min_secs, max_duration=max_secs)
+             s["start"], s["end"] = ns, ne
+         deduped = dedupe_overlapping(shorts)
+@@ -2393,7 +2412,7 @@ def _visual_pass(client, model_name, video_path, duration, language,
+         prompt = gemini_worker.VISUAL_PROMPT_TEMPLATE.format(
+             video_duration=duration, language=language,
+             min_clips=min_clips, max_clips=max_clips,
+-            min_secs=min_secs, max_secs=max_secs) + (hint or "")
++            min_secs=min_secs, max_secs=max_secs) + (hint or "") + content_context.instruction()
+         config = genai_types.GenerateContentConfig(
+             response_mime_type="application/json",
+             response_schema=gemini_worker.VisualResponse,
+@@ -2839,6 +2858,9 @@ if __name__ == '__main__':
+                 "Clip detection failed — the AI model did not return usable clips for this video.")
+         else:
+             print(f"🔥 Found {len(clips_data['shorts'])} clips!")
++            # Local change: GAME_NAME_FIX ("GTA V" -> "GTA VI") before metadata
++            # is written and before any hook is burned.
++            content_context.fix_clips(clips_data['shorts'])
+ 
+             # Save metadata. Silent videos have no transcript → no subtitles,
+             # which is correct (there's no speech to caption).
+diff --git a/mcp_server.py b/mcp_server.py
+index 5439cb9..6b86de0 100644
+--- a/mcp_server.py
++++ b/mcp_server.py
+@@ -116,8 +116,11 @@ TOOLS = [
+                 "layouts": {
+                     "type": "array",
+                     "items": {"type": "string",
+-                              "enum": ["auto", "split", "screencast", "speaker_cut", "punch_in"]},
+-                    "description": "Optional extra reframe layouts. 'auto' lets AI pick per video.",
++                              "enum": ["auto", "split", "screencast", "speaker_cut", "punch_in",
++                                       "gameplay"]},
++                    "description": "Optional extra reframe layouts. 'auto' lets AI pick per video. "
++                                   "'gameplay' (local addition): gameplay on top, the streamer's "
++                                   "webcam below, for stream VODs with a facecam.",
+                 },
+                 "output_format": {
+                     "type": "string",
+diff --git a/reframe_v2.py b/reframe_v2.py
+index 4211156..58b4205 100644
+--- a/reframe_v2.py
++++ b/reframe_v2.py
+@@ -25,6 +25,7 @@ import active_speaker
+ import gpu_decode
+ import gpu_render
+ import camera_inset
++import gameplay_layout  # local addition: webcam band over gameplay
+ import punch_in
+ import screencast_layout
+ import layout_ranges
+@@ -272,7 +273,8 @@ def apply_crop_overrides(xs, strategies, scene_boundaries, overrides,
+ 
+ 
+ # Layouts whose crop is fixed for the whole scene: no camera trajectory.
+-_STATIC_LAYOUTS = ('GENERAL', 'SPLIT', 'SCREENCAST', 'WIDE', 'INSET', 'ALTERNATE')
++_STATIC_LAYOUTS = ('GENERAL', 'SPLIT', 'SCREENCAST', 'WIDE', 'INSET', 'ALTERNATE',
++                   'GAMEPLAY')
+ 
+ # Decode only the frames the trajectory runs a detector on (see
+ # _detection_frames). SPARSE_TRAJECTORY=0 pipes every frame again.
+@@ -701,6 +703,20 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
+         if not content_ranges and screencast_layout.ENABLED:
+             content_ranges = screen_ranges(input_video, scenes, fps, strategies)
+ 
++    # Local addition: a stream VOD with the webcam composited over the game
++    # renders every scene as webcam band + gameplay band (gameplay_layout). The
++    # overlay is fixed for the stream, so it wins over the per-scene upgrades.
++    gameplay_box = None
++    if not force_strategy and not passthrough and gameplay_layout.ENABLED:
++        try:
++            gameplay_box = gameplay_layout.detect_facecam(input_video)
++        except Exception as e:
++            print(f"   ⚠️ Gameplay layout skipped ({e}).")
++        if gameplay_box:
++            strategies = ['GAMEPLAY'] * len(scenes)
++            content_ranges = []
++            print(f"   🎮 GAMEPLAY layout on {len(scenes)} scene(s)")
++
+     # SPLIT is an upgrade applied on top of the TRACK/GENERAL verdict, keyed by
+     # the scene's START FRAME rather than its index: scene_frame_ranges() drops
+     # empty ranges, so indices there don't line up with `scenes`. A surviving
+@@ -863,12 +879,30 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
+         # the ffmpeg one; every other layout is its filtergraph.
+         specs = []
+         bands = {}  # WIDE scene start -> (top, bottom) of its picture
++        seams = {}  # GAMEPLAY scene start -> caption line (local addition)
+         for idx, (start_f, end_f, strategy) in enumerate(ranges):
+             ss = start_f / fps
+             dur = (end_f - start_f) / fps
+             boxes = None
+ 
+-            if strategy == 'INSET':
++            if strategy == 'GAMEPLAY':
++                frac = gameplay_layout.game_band_fraction(
++                    orig_w, orig_h, out_w, out_h, gameplay_box)
++                centre = None
++                if frac < 0.98:
++                    try:
++                        centre = screencast_layout.wide_action_centre(
++                            input_video, start_f, end_f, frac)
++                    except Exception:
++                        centre = None
++                graph = gameplay_layout.gameplay_filtergraph(
++                    orig_w, orig_h, out_w, out_h, gameplay_box,
++                    0.5 if centre is None else centre)
++                seam = gameplay_layout.caption_seam(
++                    orig_w, orig_h, out_w, out_h, gameplay_box)
++                if seam:
++                    seams[start_f] = seam
++            elif strategy == 'INSET':
+                 graph = camera_inset.inset_filtergraph(
+                     orig_w, orig_h, out_w, out_h, insets.get(start_f, inset))
+             elif strategy == 'SCREENCAST':
+@@ -930,7 +964,7 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
+     # Tell the caption pass which stretches are stacked, and the hook where a
+     # WIDE picture sits (see layout_ranges).
+     layout_ranges.write(final_output_video,
+-                        [(s / fps, e / fps, strategy, bands.get(s))
++                        [(s / fps, e / fps, strategy, bands.get(s), seams.get(s))
+                          for s, e, strategy in ranges])
+     print(f"   ✅ Clip saved to {final_output_video}")
+     return True
+diff --git a/subtitles.py b/subtitles.py
+index e42b5c2..8c3c23c 100644
+--- a/subtitles.py
++++ b/subtitles.py
+@@ -395,10 +395,25 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
+     # (start, end) in clip seconds (layout_ranges.split_ranges); the style's
+     # own alignment still rules everywhere else. Only the ASS path can do
+     # this: SRT burns carry one alignment for the whole file.
+-    seam_ranges = [(float(a), float(b)) for a, b in (split_ranges or [])]
++    seam_ranges = []
++    for r in split_ranges or []:
++        try:
++            seam_ranges.append((float(r[0]), float(r[1]),
++                                float(r[2]) if len(r) > 2 and r[2] else None))
++        except (TypeError, ValueError, IndexError):
++            continue
+ 
+     def seam_prefix(t):
+-        return "{\\an5}" if any(a <= t < b for a, b in seam_ranges) else ""
++        # Local addition (GAMEPLAY, webcam at the bottom): the text is centred
++        # ON the gameplay/webcam line. With only PlayResY 288 set, libass uses
++        # PlayResX 384 (288 * 4/3), so x=192 is the frame's horizontal middle
++        # (checked on a 1080x1920 burn).
++        for a, b, line in seam_ranges:
++            if a <= t < b:
++                if line is None:
++                    return "{\\an5}"
++                return "{\\an5\\pos(192,%.1f)}" % (line * 288)
++        return ""
+ 
+     safe_font = _sanitize_font_name(font_name)
+     base_opacity = _clamp_number(base_opacity, 0.05, 1.0, 1.0)
+diff --git a/thumbnail.py b/thumbnail.py
+index e959552..78f25a3 100644
+--- a/thumbnail.py
++++ b/thumbnail.py
+@@ -8,6 +8,8 @@ from google import genai
+ from google.genai import types
+ from PIL import Image, ImageDraw, ImageFont, ImageFilter
+ 
++import content_context
++
+ # Text/analysis model (titles, concepts, description). Deliberately NOT tied to
+ # GEMINI_MODEL: the pipeline runs flash-lite for a closed-choice layout pick,
+ # but titles are the one place where the creative gap between lite and flash
+@@ -116,7 +118,7 @@ OUTPUT JSON:
+     print("🤖 [Thumbnail] Brainstorming titles...")
+     response = client.models.generate_content(
+         model=TEXT_MODEL,
+-        contents=frames + [brainstorm_prompt],
++        contents=frames + [brainstorm_prompt + content_context.instruction()],
+         config=types.GenerateContentConfig(response_mime_type="application/json"),
+     )
+     try:
+@@ -165,7 +167,7 @@ OUTPUT JSON:
+     print("🧐 [Thumbnail] Scoring titles...")
+     response = client.models.generate_content(
+         model=TEXT_MODEL,
+-        contents=[critic_prompt],
++        contents=[critic_prompt + content_context.instruction()],
+         config=types.GenerateContentConfig(response_mime_type="application/json"),
+     )
+     try:
+@@ -233,7 +235,7 @@ OUTPUT JSON:
+ 
+     response = client.models.generate_content(
+         model=TEXT_MODEL,
+-        contents=[prompt],
++        contents=[prompt + content_context.instruction()],
+         config=types.GenerateContentConfig(
+             response_mime_type="application/json"
+         )
+@@ -405,7 +407,7 @@ OUTPUT JSON:
+ 
+     response = client.models.generate_content(
+         model=TEXT_MODEL,
+-        contents=[prompt],
++        contents=[prompt + content_context.instruction()],
+         config=types.GenerateContentConfig(response_mime_type="application/json"),
+     )
+     try:
+@@ -628,7 +630,7 @@ Style: high contrast, saturated colours, crisp subject separation, cinematic lig
+ 
+     response = client.models.generate_content(
+         model=IMAGE_MODEL,
+-        contents=reference_images + [prompt],
++        contents=reference_images + [prompt + content_context.instruction()],
+         config=types.GenerateContentConfig(
+             response_modalities=["TEXT", "IMAGE"],
+             image_config=types.ImageConfig(aspect_ratio="16:9", image_size="2K"),
+@@ -778,7 +780,7 @@ OUTPUT: Return ONLY the description text (no JSON wrapper, no markdown code bloc
+     print("🤖 [Thumbnail] Generating YouTube description with chapters...")
+     response = client.models.generate_content(
+         model=TEXT_MODEL,
+-        contents=[prompt],
++        contents=[prompt + content_context.instruction()],
+     )
+ 
+     description = response.text.strip()

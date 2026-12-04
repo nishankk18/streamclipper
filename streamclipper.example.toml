@@ -1,0 +1,31 @@
+# Copy to streamclipper.toml (git-ignored) in your workspace folder and edit.
+# Every key is optional; missing keys use the defaults shown here.
+
+[channel]
+name = "My Clips Channel"
+# Round badge burned top-right on every clip (leave out for no badge).
+# logo = "assets/logo.png"
+
+[channel.footers]
+youtube = "New clips every day. Subscribe for more!"
+instagram = "Follow @your_handle for daily clips"
+facebook = "Follow My Clips Channel for daily clips"
+
+# Hashtags added to every caption, per platform (defaults are GTA 6 tags).
+[tags]
+youtube = "#Shorts #GTA6 #GTAVI #GrandTheftAuto"
+tiktok = "#GTA6 #GTAVI #gaming #fyp"
+instagram = "#GTA6 #GTAVI #GrandTheftAuto #gaming #reels"
+facebook = "#GTA6 #GTAVI #GrandTheftAuto #gaming"
+x = "#GTA6 #GTAVI"
+
+# Streamers you clip, keyed by channel folder name (output/live/<key>/...).
+# Each gets a hashtag and a "🎥 @handle" credit line on every platform.
+# Always credit the creator and follow their clipping rules.
+[streamers.examplestreamer]
+name = "ExampleStreamer"
+tag = "#ExampleStreamer"
+handles = { youtube = "@ExampleStreamer", tiktok = "@examplestreamer", instagram = "@examplestreamer", facebook = "ExampleStreamer", x = "@ExampleStreamer" }
+
+# [paths]
+# openshorts = "../openshorts"     # default: <workspace>/openshorts

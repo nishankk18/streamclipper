@@ -1,0 +1,42 @@
+# secrets and local config
+.env
+.env.*
+!.env.example
+streamclipper.toml
+cookies*.txt
+*.cookies
+*.pem
+*.key
+**/auth*.json
+**/storage_state*.json
+**/session*.json
+
+# workspace data (never commit footage or queues)
+openshorts/
+posting/
+output/
+live/
+downloads/
+clips/
+*.mp4
+*.ts
+*.wav
+*.narration.wav
+*.captions.ass
+*.badge.png
+cam_boxes.json
+streamers.json
+
+# python / build / test output
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.log

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/nishankk18/streamclipper/security/advisories/new
+    about: Please report vulnerabilities privately, not as public issues.
+  - name: OpenShorts issues
+    url: https://github.com/mutonby/openshorts/issues
+    about: Problems in OpenShorts itself (not the streamclipper patch) belong upstream.
